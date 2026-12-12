@@ -1,0 +1,9 @@
+build/
+dist/
+*.spec
+cookies.txt
+proxy.txt
+archive.txt
+archive_map.json
+links.txt
+__pycache__/
