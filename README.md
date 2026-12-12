@@ -65,11 +65,15 @@
 ### Как изменить программу под себя:
 1. Скачайте файл `univers_dl.py` из этого репозитория.
 2. Откройте диалог с ИИ, прикрепите файл `univers_dl.py` (или вставьте его код) и используйте базовый контекстный промт ниже, дописав в конце свою задачу.
-3. После получения обновлённого кода пересоберите `.exe` одной командой:
-   ```bash
-   pip install pyinstaller yt-dlp
-   python -m PyInstaller --onefile --console --name dl --collect-all yt_dlp univers_dl.py
-   ```
+3. После получения обновлённого кода пересоберите `.exe` (потребуется установленный Python):
+   * Установите или обновите нужные пакеты:
+     ```bash
+     python -m pip install -U pyinstaller yt-dlp
+     ```
+   * Соберите исполняемый файл (он появится в папке `dist\dl.exe`):
+     ```bash
+     python -m PyInstaller --onefile --console --name dl --collect-all yt_dlp univers_dl.py
+     ```
 
 ### 📋 Контекстный промт для ИИ (скопируйте и дополните своей задачей)
 
