@@ -444,7 +444,7 @@ class ArchiveTrackerPP(yt_dlp.postprocessor.PostProcessor):
             save_archive_map(archive_map)
         return [], info
 _PROXY_SESSION_CACHE: dict[tuple[str, ...], list[str]] = {}
-_SSL_CONTEXT = ssl.create_default_context()
+_SSL_CONTEXT = ssl._create_unverified_context()
 
 
 def extract_target_hosts(urls: list[str]) -> list[str]:
@@ -455,7 +455,7 @@ def extract_target_hosts(urls: list[str]) -> list[str]:
         if not netloc:
             continue
         if any(d in netloc for d in ('youtube.com', 'youtu.be', 'googlevideo.com')):
-            host = 'www.' + 'gstatic' + '.com'
+            host = 'cp.' + 'cloudflare' + '.com'
         elif 'soundcloud.com' in netloc or 'sndcdn.com' in netloc:
             host = 'soundcloud' + '.com'
         elif 'vk.com' in netloc or 'vkvideo.ru' in netloc:
@@ -464,7 +464,7 @@ def extract_target_hosts(urls: list[str]) -> list[str]:
             host = netloc
         if host not in hosts:
             hosts.append(host)
-    return hosts or ['www.' + 'gstatic' + '.com']
+    return hosts or ['cp.' + 'cloudflare' + '.com']
 
 
 def parse_proxy_line(raw: str) -> str:
@@ -479,9 +479,9 @@ def parse_proxy_line(raw: str) -> str:
     return f'http://{line}'
 
 
-def _check_single_host(proxy_url: str, target_host: str, timeout: float = 2.0) -> bool:
-    """Проверяет реальное HTTPS-соединение (TLS) без триггера антибота YouTube."""
-    path = '/generate_204' if 'gstatic' in target_host else '/'
+def _check_single_host(proxy_url: str, target_host: str, timeout: float = 3.5) -> bool:
+    """Проверяет реальное HTTPS-соединение (TLS) через Cloudflare / целевой домен."""
+    path = '/generate_204' if 'cloudflare' in target_host else '/'
     try:
         if proxy_url.startswith(('socks4://', 'socks5://')):
             if socks is None:
@@ -526,7 +526,8 @@ def check_proxy_with_latency(proxy_url: str, target_hosts: list[str]) -> tuple[b
 
 def get_proxy_list(target_hosts: list[str], max_working: int = 5) -> tuple[list[str], bool]:
     """
-    Быстрая параллельная проверка HTTPS-прокси (50 потоков, таймаут 2с) + сортировка по пингу.
+    Быстрая параллельная проверка HTTPS-прокси (25 потоков, таймаут 3.5с) + сортировка по пингу.
+    Сохраняет исходный порядок сверху вниз (совместимо с отсортированным выводом ProxyMan).
     """
     if not os.path.exists(PROXY_FILE):
         return [], False
@@ -542,13 +543,12 @@ def get_proxy_list(target_hosts: list[str], max_working: int = 5) -> tuple[list[
         return _PROXY_SESSION_CACHE[cache_key], True
 
     parsed = list(dict.fromkeys(parse_proxy_line(line) for line in raw_lines))
-    random.shuffle(parsed)
     total = len(parsed)
     hosts_label = ', '.join(target_hosts)
 
     working_with_ping: list[tuple[float, str]] = []
     checked = 0
-    executor = ThreadPoolExecutor(max_workers=min(50, total))
+    executor = ThreadPoolExecutor(max_workers=min(25, total))
     try:
         future_map = {executor.submit(check_proxy_with_latency, p, target_hosts): p for p in parsed}
         for future in as_completed(future_map):
@@ -615,6 +615,7 @@ def self_update() -> None:
         print('Обновление успешно установлено! Перезапустите dl.')
     except Exception as e:
         print(f'Ошибка при обновлении: {e}')
+
 def search_youtube_interactive(query: str, proxy: str | None = None) -> str | None:
     print(f'\nИщу на YouTube: «{query}»...')
     search_opts = {'quiet': True, 'no_warnings': True, 'extract_flat': True, 'socket_timeout': 5}
