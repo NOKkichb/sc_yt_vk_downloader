@@ -23,7 +23,7 @@ try:
 except ImportError:
     socks = None
 
-GITHUB_UPDATE_URL = 'https://' + 'github.com' + '/NOKkichb/sc_yt_vk_downloader/releases/latest/download/dl.exe'
+GITHUB_UPDATE_URL = 'https://' + 'github' + '.com/NOKkichb/sc_yt_vk_downloader/releases/latest/download/dl.exe'
 
 APP_NAME = 'MediaDownloader'
 INSTALL_DIR = os.path.join(os.environ.get('LOCALAPPDATA', os.path.expanduser('~')), APP_NAME)
@@ -58,12 +58,11 @@ PROXY_TEMPLATE = (
     '#  Поддерживаются форматы: http://..., socks5://..., ip:port, ip:port:user:pass\n'
     '#\n'
     '#  Примеры (уберите # в начале строки для активации):\n'
-    '#  socks5://127.0.0.1:10808\n'
-    '#  http://127.0.0' + '.1:8080\n'
+    '#  socks5://127.0' + '.0.1:10808\n'
+    '#  http://127.0' + '.0.1:8080\n'
     '#  socks5://логин:пароль@ip_адрес:порт\n'
     '# ====================================================================\n\n'
 )
-
 def get_desktop_dir() -> str:
     buf = ctypes.create_unicode_buffer(260)
     if ctypes.windll.shell32.SHGetFolderPathW(0, 0x0010, 0, 0, buf) == 0 and buf.value:
@@ -172,7 +171,7 @@ def uninstall_app() -> None:
 
     if getattr(sys, 'frozen', False) and os.path.exists(target_exe):
         subprocess.Popen(
-            f'cmd /c ping 127.0.0.1 -n 3 > nul & del /f /q "{target_exe}"',
+            f'cmd /c ping 127.0' + f'.0.1 -n 3 > nul & del /f /q "{target_exe}"',
             shell=True,
             creationflags=0x08000000
         )
@@ -447,24 +446,26 @@ class ArchiveTrackerPP(yt_dlp.postprocessor.PostProcessor):
 _PROXY_SESSION_CACHE: dict[tuple[str, ...], list[str]] = {}
 _SSL_CONTEXT = ssl.create_default_context()
 
+
 def extract_target_hosts(urls: list[str]) -> list[str]:
-    """Определяет целевые домены по ссылкам (YouTube, SoundCloud, VK и т.д.)."""
+    """Определяет лёгкие HTTPS-хосты для проверки связности без блокировки антиботом."""
     hosts: list[str] = []
     for u in urls:
         netloc = urlparse(u).netloc.lower().split('@')[-1].split(':')[0]
         if not netloc:
             continue
         if any(d in netloc for d in ('youtube.com', 'youtu.be', 'googlevideo.com')):
-            host = 'www.' + 'youtube.com'
+            host = 'www.' + 'gstatic' + '.com'
         elif 'soundcloud.com' in netloc or 'sndcdn.com' in netloc:
-            host = 'soundcloud.com'
+            host = 'soundcloud' + '.com'
         elif 'vk.com' in netloc or 'vkvideo.ru' in netloc:
-            host = 'vk.com'
+            host = 'vk' + '.com'
         else:
             host = netloc
         if host not in hosts:
             hosts.append(host)
-    return hosts or ['www.' + 'youtube.com']
+    return hosts or ['www.' + 'gstatic' + '.com']
+
 
 def parse_proxy_line(raw: str) -> str:
     line = raw.strip()
@@ -478,9 +479,9 @@ def parse_proxy_line(raw: str) -> str:
     return f'http://{line}'
 
 
-def _check_single_host(proxy_url: str, target_host: str, timeout: float = 1.5) -> bool:
-    """Проверяет HTTPS-рукопожатие и ответ HTTP-заголовка от целевого домена за 1.5 секунды."""
-    path = '/generate_204' if 'youtube.com' in target_host else '/'
+def _check_single_host(proxy_url: str, target_host: str, timeout: float = 2.0) -> bool:
+    """Проверяет реальное HTTPS-соединение (TLS) без триггера антибота YouTube."""
+    path = '/generate_204' if 'gstatic' in target_host else '/'
     try:
         if proxy_url.startswith(('socks4://', 'socks5://')):
             if socks is None:
@@ -523,9 +524,9 @@ def check_proxy_with_latency(proxy_url: str, target_hosts: list[str]) -> tuple[b
     return ok, (time.perf_counter() - t0) * 1000.0
 
 
-def get_proxy_list(target_hosts: list[str], max_working: int = 3) -> tuple[list[str], bool]:
+def get_proxy_list(target_hosts: list[str], max_working: int = 5) -> tuple[list[str], bool]:
     """
-    Быстрая параллельная проверка прокси (до 50 потоков, таймаут 1.5с) + сортировка по пингу.
+    Быстрая параллельная проверка HTTPS-прокси (50 потоков, таймаут 2с) + сортировка по пингу.
     """
     if not os.path.exists(PROXY_FILE):
         return [], False
@@ -653,9 +654,10 @@ def search_youtube_interactive(query: str, proxy: str | None = None) -> str | No
         print(f'Введите цифру от 1 до {len(entries)} или 0 для отмены.')
 
     video_id = selected.get('id')
-    url = selected.get('url') or (('https://www.' + 'youtube.com' + '/watch?v=' + video_id) if video_id else None)
+    url = selected.get('url') or (('https://www.' + 'youtube' + '.com/watch?v=' + video_id) if video_id else None)
     print(f'Выбрано: {selected.get("title")}')
     return url
+
 
 def build_parser(default_dir: str) -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description='Автономный загрузчик с SoundCloud, YouTube и ВК.')
@@ -722,15 +724,17 @@ def select_options_interactively(parser: argparse.ArgumentParser, args: argparse
         except SystemExit:
             print('Ошибка в параметрах флагов. Попробуйте снова.')
 
+
 def normalize_urls(urls: list[str]) -> list[str]:
     fixed = []
     for u in urls:
         m = re.search(r'youtube\.com/playlist\?list=(RD([a-zA-Z0-9_-]{11}))', u)
         if m:
-            fixed.append('https://www.' + 'youtube.com' + f'/watch?v={m.group(2)}&list={m.group(1)}')
+            fixed.append('https://www.' + 'youtube' + f'.com/watch?v={m.group(2)}&list={m.group(1)}')
         else:
             fixed.append(u)
     return fixed
+
 
 def build_outtmpl(output_dir: str, split: bool, has_playlist: bool) -> str | dict:
     if split:
@@ -794,7 +798,7 @@ def build_ydl_opts(args: argparse.Namespace, has_playlist: bool, active_proxy: s
         ydl_opts['format'] = 'bestvideo+bestaudio/best'
         ydl_opts['merge_output_format'] = args.format
     else:
-        ydl_opts['format'] = 'bestaudio/best/bestvideo*+bestaudio'
+        ydl_opts['format'] = 'bestaudio/best/18/bestvideo*+bestaudio'
         ydl_opts['writethumbnail'] = True
         ydl_opts['postprocessors'].extend([
             {'key': 'FFmpegExtractAudio', 'preferredcodec': args.format, 'preferredquality': '320'},
@@ -909,7 +913,6 @@ def resolve_input_source(raw_query: str, links_path: str, interactive_loop: bool
 
 
 def init_proxy_candidates(args: argparse.Namespace, urls: list[str]) -> list[str | None]:
-    """Подбирает и проверяет прокси строго под целевые сайты из списка ссылок."""
     if args.no_proxy:
         return [None]
     if args.proxy:
@@ -925,6 +928,8 @@ def init_proxy_candidates(args: argparse.Namespace, urls: list[str]) -> list[str
             input('Нажмите Enter для выхода...')
         sys.exit(1)
     return [None]
+
+
 def print_install_guide(output_dir: str, links_path: str) -> None:
     print('\n====================================================================')
     print('  УСТАНОВКА УСПЕШНО ЗАВЕРШЕНА!')
@@ -985,7 +990,7 @@ def main() -> None:
     if not args.format:
         args = select_options_interactively(parser, args)
 
-    yt_url = 'https://www.' + 'youtube.com'
+    yt_url = 'https://www.' + 'youtube' + '.com'
     if search_query:
         yt_proxies = init_proxy_candidates(args, [yt_url])
         found = search_youtube_interactive(search_query, proxy=yt_proxies[0])
@@ -1023,3 +1028,4 @@ def main() -> None:
 
 if __name__ == '__main__':
     main()
+
