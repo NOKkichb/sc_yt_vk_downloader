@@ -22,6 +22,7 @@ try:
 except ImportError:
     socks = None
 
+CURRENT_VERSION = "1.0.3"
 GITHUB_UPDATE_URL = 'https://' + 'github' + '.com/NOKkichb/sc_yt_vk_downloader/releases/latest/download/dl.exe'
 
 APP_NAME = 'MediaDownloader'
@@ -54,7 +55,7 @@ PROXY_TEMPLATE = (
     '#  СПИСОК ПРОКСИ ДЛЯ АВТОМАТИЧЕСКОЙ РОТАЦИИ (sc_yt_vk_downloader)\n'
     '# ====================================================================\n'
     '#  Впишите сюда один или несколько прокси (по одному на строку).\n'
-    '#  Поддерживаются форматы: http://..., socks5://..., ip:port, ip:port:user:pass\n'
+    '#  Поддерживаются форматы: http://..., socks4://..., socks5://..., ip:port\n'
     '#\n'
     '#  Примеры (уберите # в начале строки для активации):\n'
     '#  socks5://127.0' + '.0.1:10808\n'
@@ -62,7 +63,6 @@ PROXY_TEMPLATE = (
     '#  socks5://логин:пароль@ip_адрес:порт\n'
     '# ====================================================================\n\n'
 )
-
 def get_desktop_dir() -> str:
     buf = ctypes.create_unicode_buffer(260)
     if ctypes.windll.shell32.SHGetFolderPathW(0, 0x0010, 0, 0, buf) == 0 and buf.value:
@@ -250,7 +250,6 @@ def ensure_dependencies() -> None:
     winget_links = os.path.join(os.environ.get('LOCALAPPDATA', ''), 'Microsoft', 'WinGet', 'Links')
     if os.path.exists(winget_links):
         os.environ['PATH'] = f"{winget_links};{os.environ.get('PATH', '')}"
-
 JUNK_REGEXES = [
     re.compile(
         r'\s*[\(\[\{][^)\]\}]*(?:official|music\s*video|lyric|lyrics|audio|visualizer|hd|4k|8k|hq|'
@@ -427,10 +426,11 @@ class ArchiveTrackerPP(yt_dlp.postprocessor.PostProcessor):
             archive_map[entry_id] = paths
             save_archive_map(archive_map)
         return [], info
-
 _PROXY_SESSION_CACHE: dict[tuple[str, ...], list[str]] = {}
+_EXHAUSTED_PROXIES: set[str] = set()
 _SSL_CONTEXT = ssl._create_unverified_context()
-_CF_CHECK_HOST = 'cp.' + 'cloudflare' + '.com'
+_GSTATIC_HOST = 'www.' + 'gstatic' + '.com'
+_GSTATIC_PATH = '/generate_204'
 
 def extract_target_hosts(urls: list[str]) -> list[str]:
     """Определяет лёгкие HTTPS-хосты проверки без блокировок антиботом."""
@@ -440,7 +440,7 @@ def extract_target_hosts(urls: list[str]) -> list[str]:
         if not netloc:
             continue
         if any(d in netloc for d in ('youtube.com', 'youtu.be', 'googlevideo.com')):
-            host = _CF_CHECK_HOST
+            host = _GSTATIC_HOST
         elif 'soundcloud.com' in netloc or 'sndcdn.com' in netloc:
             host = 'soundcloud' + '.com'
         elif 'vk.com' in netloc or 'vkvideo.ru' in netloc:
@@ -449,7 +449,7 @@ def extract_target_hosts(urls: list[str]) -> list[str]:
             host = netloc
         if host not in hosts:
             hosts.append(host)
-    return hosts or [_CF_CHECK_HOST]
+    return hosts or [_GSTATIC_HOST]
 
 def parse_proxy_line(raw: str) -> str:
     line = raw.strip()
@@ -463,8 +463,8 @@ def parse_proxy_line(raw: str) -> str:
     return f'http://{line}'
 
 def _check_single_host(proxy_url: str, target_host: str, timeout: float = 3.5) -> bool:
-    """Проверяет реальное HTTPS-соединение (TLS) через Cloudflare / целевой домен."""
-    path = '/generate_204' if 'cloudflare' in target_host else '/'
+    """Проверяет реальное HTTPS-соединение (TLS) без ложных отказов и 403."""
+    path = _GSTATIC_PATH if 'gstatic' in target_host else '/'
     try:
         if proxy_url.startswith(('socks4://', 'socks5://')):
             if socks is None:
@@ -505,9 +505,20 @@ def check_proxy_with_latency(proxy_url: str, target_hosts: list[str]) -> tuple[b
     ok = all(_check_single_host(proxy_url, host) for host in target_hosts)
     return ok, (time.perf_counter() - t0) * 1000.0
 
-def get_proxy_list(target_hosts: list[str], max_working: int = 5) -> tuple[list[str], bool]:
+def mark_proxy_exhausted(proxy_url: str | None) -> None:
+    """Помечает прокси как исчерпанный (бан YouTube/ошибка), чтобы не брать его повторно в сессии."""
+    if not proxy_url:
+        return
+    _EXHAUSTED_PROXIES.add(proxy_url)
+    for key in list(_PROXY_SESSION_CACHE.keys()):
+        _PROXY_SESSION_CACHE[key] = [p for p in _PROXY_SESSION_CACHE[key] if p not in _EXHAUSTED_PROXIES]
+        if not _PROXY_SESSION_CACHE[key]:
+            del _PROXY_SESSION_CACHE[key]
+
+def get_proxy_list(target_hosts: list[str], batch_size: int = 5, exclude_checked: set[str] | None = None) -> tuple[list[str], bool]:
     """
-    Быстрая параллельная проверка HTTPS-прокси (25 потоков) с сортировкой по скорости отклика (мс).
+    Быстрая параллельная проверка HTTPS-прокси (25 потоков) с сортировкой по скорости отклика.
+    Поддерживает добор следующих партий, если первая пятёрка получила капчу YouTube.
     """
     if not os.path.exists(PROXY_FILE):
         return [], False
@@ -519,10 +530,17 @@ def get_proxy_list(target_hosts: list[str], max_working: int = 5) -> tuple[list[
         return [], False
 
     cache_key = tuple(sorted(target_hosts))
-    if cache_key in _PROXY_SESSION_CACHE:
+    if not exclude_checked and cache_key in _PROXY_SESSION_CACHE and _PROXY_SESSION_CACHE[cache_key]:
         return _PROXY_SESSION_CACHE[cache_key], True
 
-    parsed = list(dict.fromkeys(parse_proxy_line(line) for line in raw_lines))
+    skip_set = set(_EXHAUSTED_PROXIES)
+    if exclude_checked:
+        skip_set.update(exclude_checked)
+
+    parsed = [p for p in dict.fromkeys(parse_proxy_line(line) for line in raw_lines) if p not in skip_set]
+    if not parsed:
+        return [], True
+
     total = len(parsed)
     hosts_label = ', '.join(target_hosts)
 
@@ -534,12 +552,14 @@ def get_proxy_list(target_hosts: list[str], max_working: int = 5) -> tuple[list[
         for future in as_completed(future_map):
             checked += 1
             p = future_map[future]
+            if exclude_checked is not None:
+                exclude_checked.add(p)
             is_ok, ms = future.result()
             if is_ok:
                 working_with_ping.append((ms, p))
             sys.stdout.write(f'\r[Прокси -> {hosts_label}] Проверка: {checked}/{total} | Рабочих: {len(working_with_ping)}   ')
             sys.stdout.flush()
-            if len(working_with_ping) >= max_working:
+            if len(working_with_ping) >= batch_size:
                 break
     finally:
         executor.shutdown(wait=False, cancel_futures=True)
@@ -553,7 +573,7 @@ def get_proxy_list(target_hosts: list[str], max_working: int = 5) -> tuple[list[
         _PROXY_SESSION_CACHE[cache_key] = sorted_proxies
         return sorted_proxies, True
 
-    print(f'[Прокси] Проверено {checked}/{total} — ни один прокси не открывает [{hosts_label}].')
+    print(f'[Прокси] Проверено {checked}/{total} — рабочих прокси больше не найдено.')
     return [], True
 
 def get_default_cookies() -> str | None:
@@ -591,12 +611,13 @@ def self_update() -> None:
         print('Обновление успешно установлено! Перезапустите dl.')
     except Exception as e:
         print(f'Ошибка при обновлении: {e}')
-
-def search_youtube_interactive(query: str, proxy: str | None = None) -> str | None:
+def search_youtube_interactive(query: str, proxy: str | None = None, browser: str | None = None) -> str | None:
     print(f'\nИщу на YouTube: «{query}»...')
     search_opts = {'quiet': True, 'no_warnings': True, 'extract_flat': True, 'socket_timeout': 6}
     if proxy:
         search_opts['proxy'] = proxy
+    if browser:
+        search_opts['cookiesfrombrowser'] = (browser.lower(),)
 
     try:
         with yt_dlp.YoutubeDL(search_opts) as ydl:
@@ -652,10 +673,10 @@ def build_parser(default_dir: str) -> argparse.ArgumentParser:
     parser.add_argument('-q', '--quick', action='store_true', help='Быстрый конвейерный режим')
     parser.add_argument('-u', '--update', action='store_true', help='Обновить программу')
     parser.add_argument('-c', '--cookies', default=get_default_cookies(), help='Путь к файлу cookies.txt')
+    parser.add_argument('-b', '--browser', default=None, help='Взять куки из браузера (chrome, edge, firefox, opera, brave)')
     parser.add_argument('-p', '--proxy', default=None, help='Указать разовый адрес прокси')
     parser.add_argument('-d', '--no-proxy', action='store_true', help='Отключить прокси (качать напрямую)')
     return parser
-
 def select_options_interactively(parser: argparse.ArgumentParser, args: argparse.Namespace) -> argparse.Namespace:
     print(f'\nПапка сохранения: {args.output}')
     print('Выберите формат и при необходимости добавьте флаги через пробел:')
@@ -665,7 +686,7 @@ def select_options_interactively(parser: argparse.ArgumentParser, args: argparse
     print('  Флаги: -s (нарезка по таймкодам) | -t (вшить текст)   | -n (громкость)')
     print('         -k (обрезать тишину)     | -r (скачать заново)| -a (весь плейлист)')
     print('         -l 20 (лимит треков)     | -d (без прокси)    | -q (быстрый режим)')
-    print('         --set-dir (сменить папку)')
+    print('         -b edge (куки браузера)  | --set-dir (сменить папку)')
     print('  Пример: 1 -n -q   или просто Enter (для обычного mp3)\n')
 
     num_map = {'': 'mp3', '1': 'mp3', '2': 'm4a', '3': 'flac', '4': 'wav', '5': 'opus', '6': 'mp4', '7': 'mkv', '8': 'webm'}
@@ -695,6 +716,8 @@ def select_options_interactively(parser: argparse.ArgumentParser, args: argparse
             args.playlist = args.playlist or interactive_args.playlist
             args.no_proxy = args.no_proxy or interactive_args.no_proxy
             args.quick = args.quick or interactive_args.quick
+            if interactive_args.browser:
+                args.browser = interactive_args.browser
             if interactive_args.limit != 50:
                 args.limit = interactive_args.limit
             return args
@@ -731,12 +754,13 @@ def build_ydl_opts(args: argparse.Namespace, has_playlist: bool, active_proxy: s
         'no_warnings': True,
         'ignoreerrors': has_playlist,
         'noplaylist': not has_playlist,
-        'concurrent_fragment_downloads': 3 if active_proxy else 2,
+        'concurrent_fragment_downloads': 4 if active_proxy else 2,
         'socket_timeout': 6 if active_proxy else 15,
         'retries': 2 if multi_proxy else 20,
         'fragment_retries': 3 if multi_proxy else 20,
         'retry_sleep_functions': {'http': lambda n: 1 if active_proxy else 2},
         'http_chunk_size': 524288 if active_proxy else 2097152,
+        'extractor_args': {'youtube': {'player_client': ['ios', 'mweb', 'tv_samsung']}},
         'postprocessors': [],
     }
 
@@ -773,7 +797,7 @@ def build_ydl_opts(args: argparse.Namespace, has_playlist: bool, active_proxy: s
         ydl_opts['format'] = 'bestvideo+bestaudio/best'
         ydl_opts['merge_output_format'] = args.format
     else:
-        ydl_opts['format'] = 'bestaudio/best/18/bestvideo*+bestaudio'
+        ydl_opts['format'] = 'bestaudio[protocol^=m3u8]/bestaudio/best/18/bestvideo*+bestaudio'
         ydl_opts['writethumbnail'] = True
         ydl_opts['postprocessors'].extend([
             {'key': 'FFmpegExtractAudio', 'preferredcodec': args.format, 'preferredquality': '320'},
@@ -793,13 +817,15 @@ def build_ydl_opts(args: argparse.Namespace, has_playlist: bool, active_proxy: s
         ydl_opts['postprocessors'].append({'key': 'EmbedThumbnail'})
     ydl_opts['postprocessors'].append({'key': 'FFmpegMetadata'})
 
-    if args.cookies and os.path.exists(args.cookies):
+    if args.browser:
+        ydl_opts['cookiesfrombrowser'] = (args.browser.lower(),)
+    elif args.cookies and os.path.exists(args.cookies):
         ydl_opts['cookiefile'] = args.cookies
+
     if active_proxy:
         ydl_opts['proxy'] = active_proxy
     return ydl_opts
-
-def download_media(urls: list[str], args: argparse.Namespace, from_batch_file: bool, links_path: str, proxy_candidates: list[str | None]) -> str | None:
+def download_media(urls: list[str], args: argparse.Namespace, from_batch_file: bool, links_path: str) -> None:
     os.makedirs(args.output, exist_ok=True)
     sync_archive_with_disk()
 
@@ -809,55 +835,90 @@ def download_media(urls: list[str], args: argparse.Namespace, from_batch_file: b
         any(k in u.lower() for k in ['list=', '/playlist', '/sets/', '/album/']) for u in urls
     )
 
-    for idx, active_proxy in enumerate(proxy_candidates, start=1):
-        ydl_opts = build_ydl_opts(args, has_playlist, active_proxy, len(proxy_candidates) > 1)
-        try:
-            with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-                ydl.add_post_processor(SmartCleanerAndSplitterPP(ydl, enable_split=args.split), when='pre_process')
-                ydl.add_post_processor(ArchiveTrackerPP(ydl), when='after_move')
+    use_file_rotation = not args.no_proxy and not args.proxy
+    target_hosts = extract_target_hosts(urls) if use_file_rotation else []
+    checked_in_run: set[str] = set()
+    max_waves = 3 if use_file_rotation else 1
 
-                print(f'\nЗагружаем ссылок: {len(urls)} | Формат: [{args.format.upper()}]')
-                if has_playlist:
-                    print(f'Режим плейлиста/джема: включен (лимит: {args.limit} треков)')
-                if args.split:
-                    print('Умная нарезка: включена')
-                if args.trim and not is_video:
-                    print('Обрезка тишины: включена')
-                if args.normalize and not is_video:
-                    print('Нормализация громкости: включена (-14 LUFS)')
-                if args.text:
-                    print('Субтитры/текст: включено встраивание (ru/en)')
+    for wave in range(1, max_waves + 1):
+        if args.no_proxy:
+            proxy_candidates: list[str | None] = [None]
+        elif args.proxy:
+            proxy_candidates = [parse_proxy_line(args.proxy)]
+        else:
+            if wave > 1:
+                print(f'\n[Ротация прокси: волна {wave}/{max_waves}] Подбираю следующую партию прокси...')
+            proxy_candidates, has_file_entries = get_proxy_list(
+                target_hosts, batch_size=5, exclude_checked=checked_in_run if wave > 1 else None
+            )
+            if not proxy_candidates:
+                if wave == 1 and has_file_entries:
+                    print(f'[Ошибка] В proxy.txt есть прокси, но ни один не открывает {", ".join(target_hosts)}. Обновите список или запустите с флагом -d.')
+                    if not args.quick:
+                        input('Нажмите Enter для выхода...')
+                    sys.exit(1)
+                elif wave == 1:
+                    proxy_candidates = [None]
+                else:
+                    print('\n[Ошибка] Закончились рабочие прокси в proxy.txt. Попробуйте позже или добавьте куки браузера (-b edge / -b chrome).', file=sys.stderr)
+                    if not args.quick:
+                        input('Нажмите Enter для выхода...')
+                    sys.exit(1)
+
+        for idx, active_proxy in enumerate(proxy_candidates, start=1):
+            ydl_opts = build_ydl_opts(args, has_playlist, active_proxy, use_file_rotation)
+            try:
+                with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                    ydl.add_post_processor(SmartCleanerAndSplitterPP(ydl, enable_split=args.split), when='pre_process')
+                    ydl.add_post_processor(ArchiveTrackerPP(ydl), when='after_move')
+
+                    print(f'\nЗагружаем ссылок: {len(urls)} | Формат: [{args.format.upper()}]')
+                    if has_playlist:
+                        print(f'Режим плейлиста/джема: включен (лимит: {args.limit} треков)')
+                    if args.split:
+                        print('Умная нарезка: включена')
+                    if args.trim and not is_video:
+                        print('Обрезка тишины: включена')
+                    if args.normalize and not is_video:
+                        print('Нормализация громкости: включена (-14 LUFS)')
+                    if args.text:
+                        print('Субтитры/текст: включено встраивание (ru/en)')
+                    if args.browser:
+                        print(f'Куки браузера: {args.browser}')
+                    if active_proxy:
+                        wave_str = f'Волна {wave}, ' if max_waves > 1 else ''
+                        print(f'Используется прокси [{wave_str}{idx}/{len(proxy_candidates)}]: {active_proxy}')
+                    print('Ожидайте надписи «Готово!»...')
+
+                    ydl.download(urls)
+                    abs_output_dir = os.path.abspath(args.output)
+                    print(f'\nГотово! Файлы сохранены в папку: {abs_output_dir}')
+
+                    if from_batch_file:
+                        clear_links_file(links_path)
+
+                    if not args.quick:
+                        open_choice = input('Открыть папку в Проводнике? [y / Enter = да, n = нет]: ').strip().lower()
+                        if open_choice in ('', 'y', 'yes', 'д', 'да', '1'):
+                            os.startfile(abs_output_dir)
+                    return
+            except yt_dlp.utils.DownloadError as e:
                 if active_proxy:
-                    print(f'Используется прокси [{idx}/{len(proxy_candidates)}]: {active_proxy}')
-                print('Ожидайте надписи «Готово!»...')
-
-                ydl.download(urls)
-                abs_output_dir = os.path.abspath(args.output)
-                print(f'\nГотово! Файлы сохранены в папку: {abs_output_dir}')
-
-                if from_batch_file:
-                    clear_links_file(links_path)
-
-                if not args.quick:
-                    open_choice = input('Открыть папку в Проводнике? [y / Enter = да, n = нет]: ').strip().lower()
-                    if open_choice in ('', 'y', 'yes', 'д', 'да', '1'):
-                        os.startfile(abs_output_dir)
-                return active_proxy
-        except yt_dlp.utils.DownloadError as e:
-            if idx < len(proxy_candidates):
-                print(f'\n[Ротация прокси] Прокси {active_proxy} не справился ({e}). Пробую следующий ({idx + 1}/{len(proxy_candidates)})...')
-            else:
-                print(f'\nОшибка при скачивании: {e}', file=sys.stderr)
+                    mark_proxy_exhausted(active_proxy)
+                if idx < len(proxy_candidates):
+                    print(f'\n[Ротация прокси] Прокси {active_proxy} не справился ({e}). Пробую следующий ({idx + 1}/{len(proxy_candidates)})...')
+                elif wave < max_waves:
+                    print(f'\n[Ротация прокси] Все прокси в волне {wave} не справились ({e}). Ищу новые...')
+                else:
+                    print(f'\nОшибка при скачивании: {e}', file=sys.stderr)
+                    if not args.quick:
+                        input('Нажмите Enter для выхода...')
+                    sys.exit(1)
+            except Exception as e:
+                print(f'\nКритическая ошибка: {e}', file=sys.stderr)
                 if not args.quick:
                     input('Нажмите Enter для выхода...')
                 sys.exit(1)
-        except Exception as e:
-            print(f'\nКритическая ошибка: {e}', file=sys.stderr)
-            if not args.quick:
-                input('Нажмите Enter для выхода...')
-            sys.exit(1)
-    return None
-
 def resolve_input_source(raw_query: str, links_path: str, interactive_loop: bool = False) -> tuple[str | None, list[str], bool]:
     if raw_query:
         if raw_query.startswith(('http://', 'https://')):
@@ -886,26 +947,9 @@ def resolve_input_source(raw_query: str, links_path: str, interactive_loop: bool
         return None, [manual], False
     return manual, [], False
 
-def init_proxy_candidates(args: argparse.Namespace, urls: list[str]) -> list[str | None]:
-    if args.no_proxy:
-        return [None]
-    if args.proxy:
-        return [parse_proxy_line(args.proxy)]
-
-    target_hosts = extract_target_hosts(urls)
-    working_proxies, has_file_entries = get_proxy_list(target_hosts)
-    if working_proxies:
-        return working_proxies
-    if has_file_entries:
-        print(f'[Ошибка] В proxy.txt есть прокси, но ни один не открывает {", ".join(target_hosts)}. Обновите список или запустите с флагом -d.')
-        if not args.quick:
-            input('Нажмите Enter для выхода...')
-        sys.exit(1)
-    return [None]
-
 def print_install_guide(output_dir: str, links_path: str) -> None:
     print('\n====================================================================')
-    print('  УСТАНОВКА УСПЕШНО ЗАВЕРШЕНА!')
+    print(f'  УСТАНОВКА УСПЕШНО ЗАВЕРШЕНА! (v{CURRENT_VERSION})')
     print('====================================================================')
     print(f'  Папка сохранения : {output_dir}')
     print(f'  Файл для списков : {links_path}')
@@ -925,6 +969,7 @@ def print_install_guide(output_dir: str, links_path: str) -> None:
     print('    -k   автоматическая обрезка тишины в начале и конце трека')
     print('    -t   скачать и вшить субтитры / текст песни внутрь файла')
     print('    -a   принудительно скачать весь плейлист, альбом или джем целиком')
+    print('    -b   подхватить куки из браузера от капчи YouTube (-b edge / -b chrome)')
     print('    -d   отключить прокси и качать напрямую')
     print('    -r   скачать трек заново, игнорируя базу скачанных (archive.txt)')
     print('====================================================================')
@@ -964,14 +1009,18 @@ def main() -> None:
 
     yt_url = 'https://www.' + 'youtube' + '.com'
     if search_query:
-        yt_proxies = init_proxy_candidates(args, [yt_url])
-        found = search_youtube_interactive(search_query, proxy=yt_proxies[0])
+        search_proxy = None
+        if args.proxy:
+            search_proxy = parse_proxy_line(args.proxy)
+        elif not args.no_proxy:
+            yt_proxies, _ = get_proxy_list(extract_target_hosts([yt_url]), batch_size=3)
+            search_proxy = yt_proxies[0] if yt_proxies else None
+        found = search_youtube_interactive(search_query, proxy=search_proxy, browser=args.browser)
         if not found:
             sys.exit(0)
         target_urls = [found]
 
-    proxy_candidates = init_proxy_candidates(args, target_urls)
-    download_media(target_urls, args, from_batch, links_path, proxy_candidates)
+    download_media(target_urls, args, from_batch, links_path)
 
     if args.quick:
         print(f'\n--- Быстрый режим активен [{args.format.upper()}] ---')
@@ -987,16 +1036,19 @@ def main() -> None:
 
             next_query, next_urls, _ = resolve_input_source(next_input, links_path, interactive_loop=True)
             if next_query:
-                yt_proxies = init_proxy_candidates(args, [yt_url])
-                found = search_youtube_interactive(next_query, proxy=yt_proxies[0])
+                search_proxy = None
+                if args.proxy:
+                    search_proxy = parse_proxy_line(args.proxy)
+                elif not args.no_proxy:
+                    yt_proxies, _ = get_proxy_list(extract_target_hosts([yt_url]), batch_size=3)
+                    search_proxy = yt_proxies[0] if yt_proxies else None
+                found = search_youtube_interactive(next_query, proxy=search_proxy, browser=args.browser)
                 if found:
                     next_urls = [found]
             if not next_urls:
                 continue
 
-            next_proxies = init_proxy_candidates(args, next_urls)
-            download_media(next_urls, args, False, links_path, next_proxies)
+            download_media(next_urls, args, False, links_path)
 
 if __name__ == '__main__':
     main()
-
