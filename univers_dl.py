@@ -62,6 +62,7 @@ PROXY_TEMPLATE = (
     '#  socks5://логин:пароль@ip_адрес:порт\n'
     '# ====================================================================\n\n'
 )
+
 def get_desktop_dir() -> str:
     buf = ctypes.create_unicode_buffer(260)
     if ctypes.windll.shell32.SHGetFolderPathW(0, 0x0010, 0, 0, buf) == 0 and buf.value:
@@ -249,6 +250,7 @@ def ensure_dependencies() -> None:
     winget_links = os.path.join(os.environ.get('LOCALAPPDATA', ''), 'Microsoft', 'WinGet', 'Links')
     if os.path.exists(winget_links):
         os.environ['PATH'] = f"{winget_links};{os.environ.get('PATH', '')}"
+
 JUNK_REGEXES = [
     re.compile(
         r'\s*[\(\[\{][^)\]\}]*(?:official|music\s*video|lyric|lyrics|audio|visualizer|hd|4k|8k|hq|'
@@ -425,20 +427,20 @@ class ArchiveTrackerPP(yt_dlp.postprocessor.PostProcessor):
             archive_map[entry_id] = paths
             save_archive_map(archive_map)
         return [], info
+
 _PROXY_SESSION_CACHE: dict[tuple[str, ...], list[str]] = {}
 _SSL_CONTEXT = ssl._create_unverified_context()
-_SPEEDTEST_HOST = 'speed.' + 'cloudflare' + '.com'
-_SPEEDTEST_BYTES = 65536
+_CF_CHECK_HOST = 'cp.' + 'cloudflare' + '.com'
 
 def extract_target_hosts(urls: list[str]) -> list[str]:
-    """Определяет целевые хосты проверки (для YouTube используется спидтест Cloudflare)."""
+    """Определяет лёгкие HTTPS-хосты проверки без блокировок антиботом."""
     hosts: list[str] = []
     for u in urls:
         netloc = urlparse(u).netloc.lower().split('@')[-1].split(':')[0]
         if not netloc:
             continue
         if any(d in netloc for d in ('youtube.com', 'youtu.be', 'googlevideo.com')):
-            host = _SPEEDTEST_HOST
+            host = _CF_CHECK_HOST
         elif 'soundcloud.com' in netloc or 'sndcdn.com' in netloc:
             host = 'soundcloud' + '.com'
         elif 'vk.com' in netloc or 'vkvideo.ru' in netloc:
@@ -447,7 +449,7 @@ def extract_target_hosts(urls: list[str]) -> list[str]:
             host = netloc
         if host not in hosts:
             hosts.append(host)
-    return hosts or [_SPEEDTEST_HOST]
+    return hosts or [_CF_CHECK_HOST]
 
 def parse_proxy_line(raw: str) -> str:
     line = raw.strip()
@@ -460,17 +462,13 @@ def parse_proxy_line(raw: str) -> str:
         return f'http://{parts[2]}:{parts[3]}@{parts[0]}:{parts[1]}'
     return f'http://{line}'
 
-def _measure_single_host(proxy_url: str, target_host: str, timeout: float = 4.0) -> tuple[bool, float]:
-    """Проверяет HTTPS-соединение и замеряет реальную скорость скачивания (КБ/с)."""
-    is_speedtest = target_host == _SPEEDTEST_HOST
-    path = f'/__down?bytes={_SPEEDTEST_BYTES}' if is_speedtest else '/'
-    method = 'GET' if is_speedtest else 'HEAD'
-    t_start = time.perf_counter()
-
+def _check_single_host(proxy_url: str, target_host: str, timeout: float = 3.5) -> bool:
+    """Проверяет реальное HTTPS-соединение (TLS) через Cloudflare / целевой домен."""
+    path = '/generate_204' if 'cloudflare' in target_host else '/'
     try:
         if proxy_url.startswith(('socks4://', 'socks5://')):
             if socks is None:
-                return False, 0.0
+                return False
             scheme, rest = proxy_url.split('://', 1)
             auth, host_port = rest.split('@', 1) if '@' in rest else ('', rest)
             host, port_str = host_port.split(':', 1)
@@ -483,76 +481,33 @@ def _measure_single_host(proxy_url: str, target_host: str, timeout: float = 4.0)
             raw_sock.connect((target_host, 443))
 
             with _SSL_CONTEXT.wrap_socket(raw_sock, server_hostname=target_host) as ssock:
-                req = f'{method} {path} HTTP/1.1\r\nHost: {target_host}\r\nUser-Agent: Mozilla/5.0\r\nConnection: close\r\n\r\n'.encode()
+                req = f'HEAD {path} HTTP/1.1\r\nHost: {target_host}\r\nUser-Agent: Mozilla/5.0\r\nConnection: close\r\n\r\n'.encode()
                 ssock.sendall(req)
-
-                header_buf = b''
-                while b'\r\n\r\n' not in header_buf:
-                    chunk = ssock.recv(1024)
-                    if not chunk:
-                        break
-                    header_buf += chunk
-
-                if b'HTTP/' not in header_buf:
-                    return False, 0.0
-
-                if not is_speedtest:
-                    elapsed = max(time.perf_counter() - t_start, 0.01)
-                    return True, 16.0 / elapsed
-
-                body_already = header_buf.split(b'\r\n\r\n', 1)[1] if b'\r\n\r\n' in header_buf else b''
-                downloaded = len(body_already)
-                while downloaded < _SPEEDTEST_BYTES:
-                    chunk = ssock.recv(8192)
-                    if not chunk:
-                        break
-                    downloaded += len(chunk)
-
-                if downloaded < _SPEEDTEST_BYTES // 2:
-                    return False, 0.0
-                elapsed = max(time.perf_counter() - t_start, 0.01)
-                kbps = (downloaded / 1024.0) / elapsed
-                return kbps >= 30.0, kbps
+                resp = ssock.recv(32)
+                return b'HTTP/' in resp
         else:
             proxy_handler = urllib.request.ProxyHandler({'http': proxy_url, 'https': proxy_url})
             opener = urllib.request.build_opener(proxy_handler)
             req = urllib.request.Request(
                 f'https://{target_host}{path}',
-                method=method,
+                method='HEAD',
                 headers={'User-Agent': 'Mozilla/5.0'}
             )
             with opener.open(req, timeout=timeout) as resp:
-                if not (200 <= resp.status < 500):
-                    return False, 0.0
-                if not is_speedtest:
-                    elapsed = max(time.perf_counter() - t_start, 0.01)
-                    return True, 16.0 / elapsed
-                data = resp.read(_SPEEDTEST_BYTES)
-                if len(data) < _SPEEDTEST_BYTES // 2:
-                    return False, 0.0
-                elapsed = max(time.perf_counter() - t_start, 0.01)
-                kbps = (len(data) / 1024.0) / elapsed
-                return kbps >= 30.0, kbps
+                return 200 <= resp.status < 500
     except urllib.error.HTTPError as e:
-        if not is_speedtest and 200 <= e.code < 500:
-            elapsed = max(time.perf_counter() - t_start, 0.01)
-            return True, 16.0 / elapsed
-        return False, 0.0
+        return 200 <= e.code < 500
     except Exception:
-        return False, 0.0
+        return False
 
-def check_proxy_speed(proxy_url: str, target_hosts: list[str]) -> tuple[bool, float]:
-    speeds: list[float] = []
-    for host in target_hosts:
-        ok, kbps = _measure_single_host(proxy_url, host)
-        if not ok:
-            return False, 0.0
-        speeds.append(kbps)
-    return True, min(speeds) if speeds else 0.0
+def check_proxy_with_latency(proxy_url: str, target_hosts: list[str]) -> tuple[bool, float]:
+    t0 = time.perf_counter()
+    ok = all(_check_single_host(proxy_url, host) for host in target_hosts)
+    return ok, (time.perf_counter() - t0) * 1000.0
 
 def get_proxy_list(target_hosts: list[str], max_working: int = 5) -> tuple[list[str], bool]:
     """
-    Параллельный спидтест HTTPS-прокси (25 потоков) с сортировкой от самого быстрого (КБ/с).
+    Быстрая параллельная проверка HTTPS-прокси (25 потоков) с сортировкой по скорости отклика (мс).
     """
     if not os.path.exists(PROXY_FILE):
         return [], False
@@ -569,36 +524,36 @@ def get_proxy_list(target_hosts: list[str], max_working: int = 5) -> tuple[list[
 
     parsed = list(dict.fromkeys(parse_proxy_line(line) for line in raw_lines))
     total = len(parsed)
-    hosts_label = 'YouTube (SpeedTest)' if target_hosts == [_SPEEDTEST_HOST] else ', '.join(target_hosts)
+    hosts_label = ', '.join(target_hosts)
 
-    working_with_speed: list[tuple[float, str]] = []
+    working_with_ping: list[tuple[float, str]] = []
     checked = 0
     executor = ThreadPoolExecutor(max_workers=min(25, total))
     try:
-        future_map = {executor.submit(check_proxy_speed, p, target_hosts): p for p in parsed}
+        future_map = {executor.submit(check_proxy_with_latency, p, target_hosts): p for p in parsed}
         for future in as_completed(future_map):
             checked += 1
             p = future_map[future]
-            is_ok, kbps = future.result()
+            is_ok, ms = future.result()
             if is_ok:
-                working_with_speed.append((kbps, p))
-            sys.stdout.write(f'\r[Прокси -> {hosts_label}] Проверка: {checked}/{total} | Быстрых: {len(working_with_speed)}   ')
+                working_with_ping.append((ms, p))
+            sys.stdout.write(f'\r[Прокси -> {hosts_label}] Проверка: {checked}/{total} | Рабочих: {len(working_with_ping)}   ')
             sys.stdout.flush()
-            if len(working_with_speed) >= max_working:
+            if len(working_with_ping) >= max_working:
                 break
     finally:
         executor.shutdown(wait=False, cancel_futures=True)
 
     print()
-    if working_with_speed:
-        working_with_speed.sort(key=lambda item: item[0], reverse=True)
-        sorted_proxies = [p for _, p in working_with_speed]
-        details = ', '.join(f'{p} ({int(kbps)} КБ/с)' for kbps, p in working_with_speed)
+    if working_with_ping:
+        working_with_ping.sort(key=lambda item: item[0])
+        sorted_proxies = [p for _, p in working_with_ping]
+        details = ', '.join(f'{p} ({int(ms)} мс)' for ms, p in working_with_ping)
         print(f'[Прокси] Топ-{len(sorted_proxies)} быстрых: {details}')
         _PROXY_SESSION_CACHE[cache_key] = sorted_proxies
         return sorted_proxies, True
 
-    print(f'[Прокси] Проверено {checked}/{total} — ни один прокси не прошёл тест скорости (>30 КБ/с).')
+    print(f'[Прокси] Проверено {checked}/{total} — ни один прокси не открывает [{hosts_label}].')
     return [], True
 
 def get_default_cookies() -> str | None:
@@ -636,6 +591,7 @@ def self_update() -> None:
         print('Обновление успешно установлено! Перезапустите dl.')
     except Exception as e:
         print(f'Ошибка при обновлении: {e}')
+
 def search_youtube_interactive(query: str, proxy: str | None = None) -> str | None:
     print(f'\nИщу на YouTube: «{query}»...')
     search_opts = {'quiet': True, 'no_warnings': True, 'extract_flat': True, 'socket_timeout': 6}
@@ -699,6 +655,7 @@ def build_parser(default_dir: str) -> argparse.ArgumentParser:
     parser.add_argument('-p', '--proxy', default=None, help='Указать разовый адрес прокси')
     parser.add_argument('-d', '--no-proxy', action='store_true', help='Отключить прокси (качать напрямую)')
     return parser
+
 def select_options_interactively(parser: argparse.ArgumentParser, args: argparse.Namespace) -> argparse.Namespace:
     print(f'\nПапка сохранения: {args.output}')
     print('Выберите формат и при необходимости добавьте флаги через пробел:')
@@ -774,7 +731,7 @@ def build_ydl_opts(args: argparse.Namespace, has_playlist: bool, active_proxy: s
         'no_warnings': True,
         'ignoreerrors': has_playlist,
         'noplaylist': not has_playlist,
-        'concurrent_fragment_downloads': 4 if active_proxy else 2,
+        'concurrent_fragment_downloads': 3 if active_proxy else 2,
         'socket_timeout': 6 if active_proxy else 15,
         'retries': 2 if multi_proxy else 20,
         'fragment_retries': 3 if multi_proxy else 20,
@@ -841,6 +798,7 @@ def build_ydl_opts(args: argparse.Namespace, has_playlist: bool, active_proxy: s
     if active_proxy:
         ydl_opts['proxy'] = active_proxy
     return ydl_opts
+
 def download_media(urls: list[str], args: argparse.Namespace, from_batch_file: bool, links_path: str, proxy_candidates: list[str | None]) -> str | None:
     os.makedirs(args.output, exist_ok=True)
     sync_archive_with_disk()
@@ -939,7 +897,7 @@ def init_proxy_candidates(args: argparse.Namespace, urls: list[str]) -> list[str
     if working_proxies:
         return working_proxies
     if has_file_entries:
-        print(f'[Ошибка] В proxy.txt есть прокси, но ни один не прошёл проверку скорости. Обновите список или запустите с флагом -d.')
+        print(f'[Ошибка] В proxy.txt есть прокси, но ни один не открывает {", ".join(target_hosts)}. Обновите список или запустите с флагом -d.')
         if not args.quick:
             input('Нажмите Enter для выхода...')
         sys.exit(1)
@@ -1041,3 +999,4 @@ def main() -> None:
 
 if __name__ == '__main__':
     main()
+
